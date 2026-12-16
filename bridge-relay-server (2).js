@@ -18,6 +18,7 @@ if (!OPERATOR_TOKEN || !INSTALL_KEY) {
 
 const S = {
   ws: null,
+  socks: [],
   connectedAt: null,
   lastSeen: null,
   device: { version: '', enabled: false, allowlist: [], tabs: 0, account: '' },
@@ -49,8 +50,7 @@ function reply(res, code, obj, ctype) {
 }
 
 // ---------- minimal RFC6455 server ----------
-function wsSend(text) {
-  const ws = S.ws;
+function wsSendOn(ws, text) {
   if (!ws || ws.destroyed) return;
   const payload = Buffer.from(text, 'utf8');
   const len = payload.length;
@@ -66,8 +66,7 @@ function wsSend(text) {
   }
   try { ws.write(Buffer.concat([head, payload])); } catch (e) {}
 }
-function wsPong(payload) {
-  const ws = S.ws;
+function wsPongOn(ws, payload) {
   if (!ws || ws.destroyed) return;
   const head = Buffer.from([0x8a, payload.length]);
   try { ws.write(Buffer.concat([head, payload])); } catch (e) {}
@@ -104,7 +103,8 @@ const server = http.createServer(async (req, res) => {
     case '/v1/status':
       return reply(res, 200, {
         ok: true,
-        connected: !!(S.ws && !S.ws.destroyed),
+        connected: liveSocks().length > 0,
+        sockets: liveSocks().length,
         connected_at: S.connectedAt,
         last_seen: S.lastSeen,
         account: ACCOUNT,
@@ -131,31 +131,55 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-function callExt(method, params, timeoutMs) {
+function liveSocks() {
+  return S.socks.filter((x) => x.ws && !x.ws.destroyed);
+}
+function sendOn(sock, method, params, timeoutMs) {
   return new Promise((resolve, reject) => {
-    if (!S.ws || S.ws.destroyed) return reject(new Error('extension not connected'));
-    if (!S.device.enabled) return reject(new Error('bridge is switched off in the extension'));
     const id = 'c' + (++S.seq);
     const timer = setTimeout(() => { S.pending.delete(id); reject(new Error('timeout waiting for browser')); }, timeoutMs || 30000);
     S.pending.set(id, { resolve, reject, timer });
-    wsSend(JSON.stringify({ type: 'cmd', id, method, params: params || {} }));
-    note(method);
+    try {
+      wsSendOn(sock.ws, JSON.stringify({ type: 'cmd', id, method, params: params || {} }));
+    } catch (e) {
+      clearTimeout(timer); S.pending.delete(id); reject(new Error('send failed'));
+    }
   });
 }
+// Several extension copies can share one install key (an old card left behind plus a new one).
+// Try the freshest socket first, then fall back to the others before giving up.
+async function callExt(method, params, timeoutMs) {
+  const socks = liveSocks().slice().sort((a, b) => (b.lastMsg || 0) - (a.lastMsg || 0));
+  if (!socks.length) throw new Error('extension not connected');
+  if (!S.device.enabled) throw new Error('bridge is switched off in the extension');
+  let lastErr = null;
+  for (const sock of socks) {
+    try {
+      const r = await sendOn(sock, method, params, Math.min(timeoutMs || 30000, 20000));
+      note(method);
+      return r;
+    } catch (e) { lastErr = e; }
+  }
+  note(method + ':failed');
+  throw lastErr || new Error('no browser answered');
+}
 
-function onMessage(text) {
+function onMessage(text, sock) {
   let m;
   try { m = JSON.parse(text); } catch (e) { return; }
   if (m.type === 'hello') {
-    if (!eq(m.key, INSTALL_KEY)) { try { S.ws.end(); } catch (e) {} S.ws = null; return; }
+    if (!eq(m.key, INSTALL_KEY)) { try { sock.ws.end(); } catch (e) {} return; }
+    sock.lastMsg = Date.now();
+    if (!S.socks.includes(sock)) S.socks.push(sock);
+    S.ws = sock.ws;
     S.connectedAt = new Date().toISOString();
     if (m.device) Object.assign(S.device, m.device);
-    wsSend(JSON.stringify({ type: 'hello_ok', account: ACCOUNT }));
+    wsSendOn(sock.ws, JSON.stringify({ type: 'hello_ok', account: ACCOUNT }));
     note('connect');
     return;
   }
-  if (m.type === 'state') { S.lastSeen = new Date().toISOString(); Object.assign(S.device, m.device || {}); return; }
-  if (m.type === 'ping') { wsSend(JSON.stringify({ type: 'pong' })); return; }
+  if (m.type === 'state') { sock.lastMsg = Date.now(); S.lastSeen = new Date().toISOString(); Object.assign(S.device, m.device || {}); return; }
+  if (m.type === 'ping') { sock.lastMsg = Date.now(); wsSendOn(sock.ws, JSON.stringify({ type: 'pong' })); return; }
   if (m.type === 'result') {
     const p = S.pending.get(m.id);
     if (!p) return;
@@ -179,6 +203,7 @@ server.on('upgrade', (req, socket) => {
     'Connection: Upgrade\r\n' +
     'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n'
   );
+  const sock = { ws: socket, lastMsg: Date.now(), at: new Date().toISOString() };
   S.ws = socket;
   S.device.enabled = false;
   let buf = Buffer.alloc(0);
@@ -207,17 +232,22 @@ server.on('upgrade', (req, socket) => {
       }
       buf = buf.slice(off + maskLen + len);
       if (opcode === 0x8) { try { socket.end(); } catch (e) {} return; }
-      if (opcode === 0x9) { wsPong(payload); continue; }
+      if (opcode === 0x9) { wsPongOn(socket, payload); continue; }
       if (opcode === 0xa) continue;
       if (opcode === 0x1) { frag = payload; fragOp = true; }
       else if (opcode === 0x0) { frag = Buffer.concat([frag || Buffer.alloc(0), payload]); }
       if (fin) {
-        if (fragOp) { onMessage((frag || payload).toString('utf8')); frag = null; fragOp = false; }
+        if (fragOp) { onMessage((frag || payload).toString('utf8'), sock); frag = null; fragOp = false; }
       }
     }
   });
   socket.on('close', () => {
-    if (S.ws === socket) { S.ws = null; S.device.enabled = false; note('disconnect'); }
+    S.socks = S.socks.filter((x) => x !== sock);
+    if (S.ws === socket) {
+      const live = liveSocks();
+      S.ws = live.length ? live[0].ws : null;
+      if (!live.length) { S.device.enabled = false; note('disconnect'); }
+    }
   });
   socket.on('error', () => {});
 });
