@@ -1,0 +1,7 @@
+{
+  "name": "bridge-relay",
+  "version": "1.0.0",
+  "private": true,
+  "main": "bridge-relay-server.js",
+  "scripts": { "start": "node bridge-relay-server.js" }
+}
