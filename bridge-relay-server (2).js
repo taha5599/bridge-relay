@@ -27,6 +27,7 @@ const S = {
   shot: null,
   shotAt: null,
   events: [],
+  chunks: new Map(),
 };
 
 function note(name) {
@@ -180,12 +181,27 @@ function onMessage(text, sock) {
   }
   if (m.type === 'state') { sock.lastMsg = Date.now(); S.lastSeen = new Date().toISOString(); Object.assign(S.device, m.device || {}); return; }
   if (m.type === 'ping') { sock.lastMsg = Date.now(); wsSendOn(sock.ws, JSON.stringify({ type: 'pong' })); return; }
+  if (m.type === 'chunk') {
+    sock.lastMsg = Date.now();
+    const c = S.chunks.get(m.id) || [];
+    c[m.seq] = m.data;
+    S.chunks.set(m.id, c);
+    return;
+  }
   if (m.type === 'result') {
     const p = S.pending.get(m.id);
     if (!p) return;
     clearTimeout(p.timer); S.pending.delete(m.id);
+    sock.lastMsg = Date.now();
     S.lastSeen = new Date().toISOString();
-    if (m.ok) p.resolve(m.data || {}); else p.reject(new Error(m.error || 'extension error'));
+    if (!m.ok) return p.reject(new Error(m.error || 'extension error'));
+    if (m.chunked) {
+      const parts = S.chunks.get(m.id) || [];
+      S.chunks.delete(m.id);
+      try { return p.resolve(JSON.parse(parts.join(''))); }
+      catch (e) { return p.reject(new Error('bad chunked reply')); }
+    }
+    return p.resolve(m.data || {});
   }
 }
 
