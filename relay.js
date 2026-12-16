@@ -50,7 +50,18 @@ function dNote(name) {
   if (D.events.length > 50) D.events.shift();
 }
 function dLive() {
-  return !!(D.sock && D.sock.ws && !D.sock.ws.destroyed);
+  if (!D.sock || !D.sock.ws || D.sock.ws.destroyed) return false;
+  // A PC that stops answering (closed lid, killed process, dropped network) must not look connected.
+  if (D.lastSeen && Date.now() - Date.parse(D.lastSeen) > 90000) return false;
+  return true;
+}
+function dDrop(sock, why) {
+  if (D.sock !== sock) return;
+  D.sock = null;
+  D.device = {};
+  dNote('disconnect:' + why);
+  for (const [, p] of D.pending) { try { clearTimeout(p.timer); p.reject(new Error('the PC disconnected')); } catch (e) {} }
+  D.pending.clear();
 }
 function dSend(obj) {
   if (dLive()) wsSendOn(D.sock.ws, JSON.stringify(obj));
@@ -147,10 +158,9 @@ function desktopUpgrade(req, socket) {
       }
     }
   });
-  socket.on('close', () => {
-    if (D.sock === sock) { D.sock = null; dNote('disconnect'); }
-  });
-  socket.on('error', () => {});
+  socket.on('close', () => dDrop(sock, 'close'));
+  socket.on('end', () => dDrop(sock, 'end'));
+  socket.on('error', () => dDrop(sock, 'error'));
 }
 
 function desktopRoute(p, req, res, url) {
